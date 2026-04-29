@@ -13,8 +13,8 @@
     - name: Validate groups exist
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
-        $groups = @("WebApp_Admins","WebApp_ReadOnly")
 
+        $groups = @("WebApp_Admins","WebApp_ReadOnly")
         $missing = @()
 
         foreach ($g in $groups) {
@@ -23,13 +23,17 @@
             }
         }
 
-        $missing | ConvertTo-Json
+        if ($missing.Count -eq 0) {
+            "[]"
+        } else {
+            $missing | ConvertTo-Json
+        }
       register: missing_groups
 
     - name: Fail if groups missing
       fail:
         msg: "Missing AD groups: {{ missing_groups.stdout }}"
-      when: (missing_groups.stdout | from_json | length) > 0
+      when: (missing_groups.stdout | default('[]') | from_json | length) > 0
 
     - name: Get users from target groups
       ansible.windows.win_shell: |
