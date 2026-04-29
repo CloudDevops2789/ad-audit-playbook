@@ -1,48 +1,58 @@
-- name: Fetch AD Users, Groups, and Domain Info
+- name: AD Audit for WebApp (DR-Aware)
   hosts: dc
   gather_facts: no
 
+  vars:
+    app_name: webapp
+    target_groups:
+      - WebApp_Admins
+      - WebApp_ReadOnly
+
   tasks:
 
-    - name: Get domain information
+    - name: Validate groups exist
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
-        Get-ADDomain | Select-Object Name, DNSRoot, DomainMode | ConvertTo-Json
-      register: domain_info
+        $groups = @("WebApp_Admins","WebApp_ReadOnly")
 
-    - name: Get all AD users
+        $missing = @()
+
+        foreach ($g in $groups) {
+            if (-not (Get-ADGroup -Filter "Name -eq '$g'")) {
+                $missing += $g
+            }
+        }
+
+        $missing | ConvertTo-Json
+      register: missing_groups
+
+    - name: Fail if groups missing
+      fail:
+        msg: "Missing AD groups: {{ missing_groups.stdout }}"
+      when: (missing_groups.stdout | from_json | length) > 0
+
+    - name: Get users from target groups
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
-        Get-ADUser -Filter * | Select-Object Name, SamAccountName | ConvertTo-Json
-      register: ad_users
 
-    - name: Get all AD groups
-      ansible.windows.win_shell: |
-        Import-Module ActiveDirectory
-        Get-ADGroup -Filter * | Select-Object Name | ConvertTo-Json
-      register: ad_groups
+        $groups = @("WebApp_Admins","WebApp_ReadOnly")
+        $result = @()
 
-    - name: Display domain info
+        foreach ($g in $groups) {
+            $users = Get-ADGroupMember -Identity $g |
+                     Where-Object { $_.objectClass -eq "user" } |
+                     Select Name, SamAccountName
+            $result += $users
+        }
+
+        $result | Sort-Object SamAccountName -Unique | ConvertTo-Json
+      register: webapp_users
+
+    - name: Fail if no users found
+      fail:
+        msg: "No users found in WebApp groups!"
+      when: (webapp_users.stdout | from_json | length) == 0
+
+    - name: Display WebApp users
       debug:
-        var: domain_info.stdout
-
-    - name: Display users
-      debug:
-        var: ad_users.stdout
-
-    - name: Display groups
-      debug:
-        var: ad_groups.stdout
-
-    - name: Save output locally (optional)
-      copy:
-        content: |
-          DOMAIN:
-          {{ domain_info.stdout }}
-
-          USERS:
-          {{ ad_users.stdout }}
-
-          GROUPS:
-          {{ ad_groups.stdout }}
-        dest: ./ad_audit_output.txt
+        msg: "{{ webapp_users.stdout | from_json }}"
