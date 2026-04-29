@@ -10,6 +10,8 @@
 
   tasks:
 
+    # ---------------- VALIDATE GROUPS ---------------- #
+
     - name: Validate groups exist
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
@@ -35,7 +37,10 @@
         msg: "Missing AD groups: {{ missing_groups.stdout }}"
       when: (missing_groups.stdout | default('[]') | from_json | length) > 0
 
-    - name: Get users from target groups
+
+    # ---------------- USER ↔ GROUP MAPPING ---------------- #
+
+    - name: Get users with group mapping
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
 
@@ -43,20 +48,44 @@
         $result = @()
 
         foreach ($g in $groups) {
-            $users = Get-ADGroupMember -Identity $g |
-                     Where-Object { $_.objectClass -eq "user" } |
-                     Select Name, SamAccountName
-            $result += $users
+            $members = Get-ADGroupMember -Identity $g |
+                       Where-Object { $_.objectClass -eq "user" }
+
+            foreach ($m in $members) {
+                $obj = [PSCustomObject]@{
+                    User  = $m.SamAccountName
+                    Name  = $m.Name
+                    Group = $g
+                }
+                $result += $obj
+            }
         }
 
-        $result | Sort-Object SamAccountName -Unique | ConvertTo-Json
-      register: webapp_users
+        if ($result.Count -eq 0) {
+            "[]"
+        } else {
+            $result | Sort-Object User | ConvertTo-Json
+        }
+      register: user_group_map
+
+
+    # ---------------- VALIDATIONS ---------------- #
 
     - name: Fail if no users found
       fail:
         msg: "No users found in WebApp groups!"
-      when: (webapp_users.stdout | from_json | length) == 0
+      when: (user_group_map.stdout | default('[]') | from_json | length) == 0
 
-    - name: Display WebApp users
+    - name: Ensure at least one admin exists
+      fail:
+        msg: "No admin users found in WebApp_Admins group!"
+      when: >
+        (user_group_map.stdout | from_json |
+         selectattr('Group','equalto','WebApp_Admins') | list | length) == 0
+
+
+    # ---------------- OUTPUT ---------------- #
+
+    - name: Display user-group mapping
       debug:
-        msg: "{{ webapp_users.stdout | from_json }}"
+        msg: "{{ user_group_map.stdout | from_json }}"
