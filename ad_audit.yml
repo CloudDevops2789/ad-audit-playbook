@@ -1,0 +1,48 @@
+- name: Fetch AD Users, Groups, and Domain Info
+  hosts: dc
+  gather_facts: no
+
+  tasks:
+
+    - name: Get domain information
+      ansible.windows.win_shell: |
+        Import-Module ActiveDirectory
+        Get-ADDomain | Select-Object Name, DNSRoot, DomainMode | ConvertTo-Json
+      register: domain_info
+
+    - name: Get all AD users
+      ansible.windows.win_shell: |
+        Import-Module ActiveDirectory
+        Get-ADUser -Filter * | Select-Object Name, SamAccountName | ConvertTo-Json
+      register: ad_users
+
+    - name: Get all AD groups
+      ansible.windows.win_shell: |
+        Import-Module ActiveDirectory
+        Get-ADGroup -Filter * | Select-Object Name | ConvertTo-Json
+      register: ad_groups
+
+    - name: Display domain info
+      debug:
+        var: domain_info.stdout
+
+    - name: Display users
+      debug:
+        var: ad_users.stdout
+
+    - name: Display groups
+      debug:
+        var: ad_groups.stdout
+
+    - name: Save output locally (optional)
+      copy:
+        content: |
+          DOMAIN:
+          {{ domain_info.stdout }}
+
+          USERS:
+          {{ ad_users.stdout }}
+
+          GROUPS:
+          {{ ad_groups.stdout }}
+        dest: ./ad_audit_output.txt
