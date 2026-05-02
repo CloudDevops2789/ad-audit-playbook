@@ -1,9 +1,8 @@
-- name: AD Audit for WebApp (DR-Aware)
+- name: AD Audit for WebApp
   hosts: dc
   gather_facts: no
 
   vars:
-    app_name: webapp
     target_groups:
       - WebApp_Admins
       - WebApp_ReadOnly
@@ -16,7 +15,7 @@
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
 
-        $groups = @("WebApp_Admins","WebApp_ReadOnly")
+        $groups = {{ target_groups | to_json }}
         $missing = @()
 
         foreach ($g in $groups) {
@@ -25,26 +24,26 @@
             }
         }
 
-        if ($missing.Count -eq 0) {
-            "[]"
-        } else {
-            $missing | ConvertTo-Json
-        }
-      register: missing_groups
+        $missing | ConvertTo-Json -Compress
+      register: missing_groups_raw
+
+    - name: Parse missing groups
+      set_fact:
+        missing_groups: "{{ missing_groups_raw.stdout | default('[]') | from_json }}"
 
     - name: Fail if groups missing
       fail:
-        msg: "Missing AD groups: {{ missing_groups.stdout }}"
-      when: (missing_groups.stdout | default('[]') | from_json | length) > 0
+        msg: "Missing AD groups: {{ missing_groups }}"
+      when: missing_groups | length > 0
 
 
-    # ---------------- USER ↔ GROUP MAPPING ---------------- #
+    # ---------------- EXTRACT USERS ---------------- #
 
-    - name: Get users with group mapping
+    - name: Get users with group mapping (clean JSON)
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
 
-        $groups = @("WebApp_Admins","WebApp_ReadOnly")
+        $groups = {{ target_groups | to_json }}
         $result = @()
 
         foreach ($g in $groups) {
@@ -52,40 +51,51 @@
                        Where-Object { $_.objectClass -eq "user" }
 
             foreach ($m in $members) {
-                $obj = [PSCustomObject]@{
-                    User  = $m.SamAccountName
-                    Name  = $m.Name
-                    Group = $g
+                $user = Get-ADUser -Identity $m.SamAccountName -Properties Name
+
+                $result += [PSCustomObject]@{
+                    username = $user.SamAccountName
+                    name     = $user.Name
+                    group    = $g
                 }
-                $result += $obj
             }
         }
 
-        if ($result.Count -eq 0) {
-            "[]"
-        } else {
-            $result | Sort-Object User | ConvertTo-Json
-        }
-      register: user_group_map
+        $result | Sort-Object username | ConvertTo-Json -Compress
+      register: user_group_raw
 
 
-    # ---------------- VALIDATIONS ---------------- #
+    # ---------------- PARSE + VALIDATE ---------------- #
+
+    - name: Convert JSON to Ansible variable
+      set_fact:
+        webapp_ad_users: "{{ user_group_raw.stdout | default('[]') | from_json }}"
 
     - name: Fail if no users found
       fail:
         msg: "No users found in WebApp groups!"
-      when: (user_group_map.stdout | default('[]') | from_json | length) == 0
+      when: webapp_ad_users | length == 0
 
     - name: Ensure at least one admin exists
       fail:
         msg: "No admin users found in WebApp_Admins group!"
       when: >
-        (user_group_map.stdout | from_json |
-         selectattr('Group','equalto','WebApp_Admins') | list | length) == 0
+        (webapp_ad_users
+         | selectattr('group','equalto','WebApp_Admins')
+         | list
+         | length) == 0
 
 
-    # ---------------- OUTPUT ---------------- #
+    # ---------------- OUTPUT FOR AWX ---------------- #
 
-    - name: Display user-group mapping
+    - name: Pass data to next job (AWX workflow)
+      set_stats:
+        data:
+          webapp_ad_users: "{{ webapp_ad_users }}"
+
+
+    # ---------------- DEBUG (optional) ---------------- #
+
+    - name: Display final structured output
       debug:
-        msg: "{{ user_group_map.stdout | from_json }}"
+        var: webapp_ad_users
