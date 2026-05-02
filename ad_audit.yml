@@ -1,4 +1,4 @@
-- name: AD Audit for WebApp
+- name: AD Audit for WebApp - DR
   hosts: dc
   gather_facts: no
 
@@ -15,7 +15,7 @@
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
 
-        $groups = {{ target_groups | to_json }} | ConvertFrom-Json
+        $groups = '{{ target_groups | to_json }}' | ConvertFrom-Json
         $missing = @()
 
         foreach ($g in $groups) {
@@ -24,7 +24,11 @@
             }
         }
 
-        $missing | ConvertTo-Json -Compress
+        if ($missing.Count -eq 0) {
+            "[]"
+        } else {
+            $missing | ConvertTo-Json -Compress
+        }
       register: missing_groups_raw
 
     - name: Parse missing groups
@@ -39,11 +43,11 @@
 
     # ---------------- EXTRACT USERS ---------------- #
 
-    - name: Get users with group mapping (clean JSON)
+    - name: Get users with group mapping
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
 
-        $groups = {{ target_groups | to_json }}
+        $groups = '{{ target_groups | to_json }}' | ConvertFrom-Json
         $result = @()
 
         foreach ($g in $groups) {
@@ -61,7 +65,11 @@
             }
         }
 
-        $result | Sort-Object username | ConvertTo-Json -Compress
+        if ($result.Count -eq 0) {
+            "[]"
+        } else {
+            $result | Sort-Object username | ConvertTo-Json -Compress
+        }
       register: user_group_raw
 
 
@@ -94,7 +102,7 @@
           webapp_ad_users: "{{ webapp_ad_users }}"
 
 
-    # ---------------- DEBUG (optional) ---------------- #
+    # ---------------- DEBUG  ---------------- #
 
     - name: Display final structured output
       debug:
