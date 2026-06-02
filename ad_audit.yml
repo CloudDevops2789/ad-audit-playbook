@@ -1,61 +1,72 @@
+---
 - name: AD Audit for WebApp - DR
   hosts: dc
   gather_facts: no
 
   vars:
-    target_groups:
-      - WebApp_Admins
-      - WebApp_ReadOnly
+    managed_group_ou: "OU=WebApp_Groups,DC=corp,DC=local"
 
   tasks:
 
-    # ---------------- VALIDATE GROUPS ---------------- #
+    ########################################################
+    # DISCOVER WEBAPP GROUPS DYNAMICALLY
+    ########################################################
 
-    - name: Validate groups exist
+    - name: Discover WebApp groups dynamically
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
 
-        $groups = '{{ target_groups | to_json }}' | ConvertFrom-Json
-        $missing = @()
+        $groups = Get-ADGroup `
+          -SearchBase "{{ managed_group_ou }}" `
+          -Filter * |
+          Select-Object -ExpandProperty Name
 
-        foreach ($g in $groups) {
-            if (-not (Get-ADGroup -Filter "Name -eq '$g'")) {
-                $missing += $g
-            }
-        }
-
-        if ($missing.Count -eq 0) {
+        if ($groups.Count -eq 0) {
             "[]"
-        } else {
-            $missing | ConvertTo-Json -Compress
         }
-      register: missing_groups_raw
+        else {
+            $groups | ConvertTo-Json -Compress
+        }
+      register: discovered_groups_raw
 
-    - name: Parse missing groups
+    ########################################################
+    # PARSE GROUP LIST
+    ########################################################
+
+    - name: Parse discovered groups
       set_fact:
-        missing_groups: "{{ missing_groups_raw.stdout | default('[]') | from_json }}"
+        discovered_groups: "{{ discovered_groups_raw.stdout | default('[]') | from_json }}"
 
-    - name: Fail if groups missing
+    ########################################################
+    # FAIL IF NO GROUPS FOUND
+    ########################################################
+
+    - name: Fail if no WebApp groups found
       fail:
-        msg: "Missing AD groups: {{ missing_groups }}"
-      when: missing_groups | length > 0
+        msg: "No WebApp groups found in managed OU!"
+      when: discovered_groups | length == 0
 
-
-    # ---------------- EXTRACT USERS ---------------- #
+    ########################################################
+    # EXTRACT USERS + GROUP MEMBERSHIP
+    ########################################################
 
     - name: Get users with group mapping
       ansible.windows.win_shell: |
         Import-Module ActiveDirectory
 
-        $groups = '{{ target_groups | to_json }}' | ConvertFrom-Json
+        $groups = '{{ discovered_groups | to_json }}' | ConvertFrom-Json
         $result = @()
 
         foreach ($g in $groups) {
+
             $members = Get-ADGroupMember -Identity $g |
                        Where-Object { $_.objectClass -eq "user" }
 
             foreach ($m in $members) {
-                $user = Get-ADUser -Identity $m.SamAccountName -Properties Name
+
+                $user = Get-ADUser `
+                    -Identity $m.SamAccountName `
+                    -Properties Name
 
                 $result += [PSCustomObject]@{
                     username = $user.SamAccountName
@@ -67,43 +78,132 @@
 
         if ($result.Count -eq 0) {
             "[]"
-        } else {
-            $result | Sort-Object username | ConvertTo-Json -Compress
+        }
+        else {
+            $result |
+            Sort-Object username |
+            ConvertTo-Json -Compress
         }
       register: user_group_raw
 
-
-    # ---------------- PARSE + VALIDATE ---------------- #
+    ########################################################
+    # PARSE USERS
+    ########################################################
 
     - name: Convert JSON to Ansible variable
       set_fact:
         webapp_ad_users: "{{ user_group_raw.stdout | default('[]') | from_json }}"
+
+    ########################################################
+    # FAIL IF NO USERS FOUND
+    ########################################################
 
     - name: Fail if no users found
       fail:
         msg: "No users found in WebApp groups!"
       when: webapp_ad_users | length == 0
 
+    ########################################################
+    # ENSURE ADMIN GROUP HAS USERS
+    ########################################################
+
     - name: Ensure at least one admin exists
       fail:
         msg: "No admin users found in WebApp_Admins group!"
       when: >
         (webapp_ad_users
-         | selectattr('group','equalto','WebApp_Admins')
-         | list
-         | length) == 0
+        | selectattr('group','equalto','WebApp_Admins')
+        | list
+        | length) == 0
 
+    ########################################################
+    # GENERATE TIMESTAMP
+    ########################################################
 
-    # ---------------- OUTPUT FOR AWX ---------------- #
+    - name: Generate timestamp
+      set_fact:
+        export_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
 
-    - name: Pass data to next job (AWX workflow)
+    ########################################################
+    # BUILD FINAL EXPORT JSON
+    ########################################################
+
+    - name: Build final export structure
+      set_fact:
+        ad_export_json:
+          env: "{{ env | default('prod') }}"
+          exported_at: "{{ export_timestamp }}"
+          webapp_ad_users: "{{ webapp_ad_users }}"
+
+    ########################################################
+    # CREATE TEMP EXPORT DIRECTORY
+    ########################################################
+
+    - name: Create temporary export directory
+      ansible.builtin.file:
+        path: /tmp/ad_exports
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+
+    ########################################################
+    # SAVE JSON LOCALLY
+    ########################################################
+
+    - name: Save AD export JSON locally
+      ansible.builtin.copy:
+        content: "{{ ad_export_json | to_nice_json }}"
+        dest: /tmp/ad_exports/ad_users.json
+      delegate_to: localhost
+
+    ########################################################
+    # UPLOAD LATEST EXPORT TO S3
+    ########################################################
+
+    - name: Upload latest export to S3
+      amazon.aws.s3_object:
+        bucket: dr-identity-state-prod
+        object: latest/ad_users.json
+        src: /tmp/ad_exports/ad_users.json
+        mode: put
+      delegate_to: localhost
+
+    ########################################################
+    # UPLOAD TIMESTAMPED ARCHIVE COPY
+    ########################################################
+
+    - name: Upload archive export to S3
+      amazon.aws.s3_object:
+        bucket: dr-identity-state-prod
+        object: "archive/ad_users_{{ export_timestamp }}.json"
+        src: /tmp/ad_exports/ad_users.json
+        mode: put
+      delegate_to: localhost
+
+    ########################################################
+    # PASS VARIABLES TO AWX WORKFLOW
+    ########################################################
+
+    - name: Pass data to next AWX job
       set_stats:
         data:
           webapp_ad_users: "{{ webapp_ad_users }}"
 
+    ########################################################
+    # CLEANUP
+    ########################################################
 
-    # ---------------- DEBUG  ---------------- #
+    - name: Cleanup temporary export file
+      ansible.builtin.file:
+        path: /tmp/ad_exports/ad_users.json
+        state: absent
+      delegate_to: localhost
+
+    ########################################################
+    # DEBUG OUTPUT
+    ########################################################
 
     - name: Display final structured output
       debug:
-        var: webapp_ad_users
+        var: ad_export_json
+...
