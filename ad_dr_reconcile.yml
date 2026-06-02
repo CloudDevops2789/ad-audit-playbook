@@ -1,0 +1,163 @@
+---
+- name: Rebuild DR Active Directory from S3 Identity State
+  hosts: windows_dc
+  gather_facts: no
+
+  vars:
+    s3_bucket: "dr-identity-state-prod"
+    s3_object: "latest/ad_users.json"
+
+  tasks:
+
+    ########################################################
+    # CREATE TEMP DIRECTORY
+    ########################################################
+
+    - name: Create temporary working directory
+      ansible.builtin.file:
+        path: /tmp/ad_restore
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+
+    ########################################################
+    # DOWNLOAD JSON FROM S3
+    ########################################################
+
+    - name: Download latest identity export from S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "{{ s3_object }}"
+        dest: /tmp/ad_restore/ad_users.json
+        mode: get
+      delegate_to: localhost
+
+    ########################################################
+    # LOAD JSON INTO VARIABLE
+    ########################################################
+
+    - name: Load AD identity JSON
+      set_fact:
+        ad_identity_data: "{{ lookup('file', '/tmp/ad_restore/ad_users.json') | from_json }}"
+      delegate_to: localhost
+
+    ########################################################
+    # EXTRACT USER LIST
+    ########################################################
+
+    - name: Extract WebApp user list
+      set_fact:
+        webapp_ad_users: "{{ ad_identity_data.webapp_ad_users }}"
+
+    ########################################################
+    # BUILD UNIQUE GROUP LIST
+    ########################################################
+
+    - name: Build unique AD group list
+      set_fact:
+        ad_groups: "{{ webapp_ad_users | map(attribute='group') | unique | list }}"
+
+    ########################################################
+    # DISPLAY IMPORTED DATA
+    ########################################################
+
+    - name: Display imported identity state
+      debug:
+        msg:
+          - "Imported Users: {{ webapp_ad_users | length }}"
+          - "Imported Groups: {{ ad_groups | length }}"
+
+    ########################################################
+    # CLEANUP EXISTING WEBAPP USERS
+    ########################################################
+
+    - name: Remove existing WebApp users
+      ansible.windows.win_shell: |
+        Import-Module ActiveDirectory
+
+        Get-ADUser -Filter 'SamAccountName -like "user*"' |
+        Remove-ADObject -Recursive -Confirm:$false
+
+        Get-ADUser -Filter 'SamAccountName -like "svc*"' |
+        Remove-ADObject -Recursive -Confirm:$false
+
+    ########################################################
+    # CLEANUP EXISTING WEBAPP GROUPS
+    ########################################################
+
+    - name: Remove existing WebApp groups
+      ansible.windows.win_shell: |
+        Import-Module ActiveDirectory
+
+        Get-ADGroup -Filter 'Name -like "WebApp_*"' |
+        Remove-ADObject -Recursive -Confirm:$false
+
+    ########################################################
+    # CREATE GROUPS
+    ########################################################
+
+    - name: Recreate WebApp groups
+      microsoft.ad.group:
+        name: "{{ item }}"
+        scope: global
+        category: security
+        state: present
+      loop: "{{ ad_groups }}"
+
+    ########################################################
+    # CREATE USERS
+    ########################################################
+
+    - name: Recreate DR users
+      microsoft.ad.user:
+        identity: "{{ item.username }}"
+        firstname: "{{ item.name }}"
+        surname: "DRUser"
+        password: "{{ dr_default_password }}"
+        update_password: on_create
+        enabled: true
+        state: present
+      loop: "{{ webapp_ad_users }}"
+
+    ########################################################
+    # ASSIGN GROUP MEMBERSHIPS
+    ########################################################
+
+    - name: Assign users to groups
+      microsoft.ad.group:
+        name: "{{ item.group }}"
+        members:
+          add:
+            - "{{ item.username }}"
+      loop: "{{ webapp_ad_users }}"
+
+    ########################################################
+    # VALIDATE USERS CREATED
+    ########################################################
+
+    - name: Validate DR users exist
+      ansible.windows.win_shell: |
+        Import-Module ActiveDirectory
+
+        Get-ADUser -Filter 'SamAccountName -like "user*"' |
+        Select SamAccountName
+      register: final_users
+
+    ########################################################
+    # DISPLAY FINAL USERS
+    ########################################################
+
+    - name: Display final DR users
+      debug:
+        var: final_users.stdout_lines
+
+    ########################################################
+    # CLEANUP TEMP FILE
+    ########################################################
+
+    - name: Remove temporary JSON file
+      ansible.builtin.file:
+        path: /tmp/ad_restore/ad_users.json
+        state: absent
+      delegate_to: localhost
+...
